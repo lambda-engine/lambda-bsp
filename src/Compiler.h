@@ -29,6 +29,7 @@ struct CompileStats
 	int brushes = 0;
 	int entities = 0;
 	int brushEntities = 0;
+	int staticProps = 0;		// prop_statics moved into the 'sprp' game lump
 	int facesBuilt = 0;			// before CSG
 	int facesEmitted = 0;
 	int facesCulledNoDraw = 0;

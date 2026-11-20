@@ -195,6 +195,12 @@ public:
 
 	void SetLumpBytes(int lump, const uint8_t* data, size_t size, int version = 0);
 	void SetLumpString(int lump, const std::string& text, int version = 0);
+
+	/**
+	 * A game lump (CGameLump): one entry of LUMP_GAME_LUMP's directory and its data, which follows the directory.
+	 * The directory's offsets are from the start of the file, so they are filled in by Write.
+	 */
+	void AddGameLump(int32_t id, uint16_t version, std::vector<uint8_t> data);
 	void SetMapRevision(int revision) { MapRevision = revision; }
 
 	bool Write(const std::string& path, std::string* outError) const;
@@ -206,7 +212,14 @@ private:
 		int version = 0;
 		bool bSet = false;
 	};
+	struct GameLump
+	{
+		int32_t id = 0;
+		uint16_t version = 0;
+		std::vector<uint8_t> data;
+	};
 	LumpData Lumps[HEADER_LUMPS];
+	std::vector<GameLump> GameLumps;
 	int MapRevision = 0;
 };
 

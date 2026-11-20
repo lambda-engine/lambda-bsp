@@ -113,8 +113,8 @@ int main(int argc, char** argv)
 	// the pieces still showing, so one face can leave several behind.
 	std::printf("  %d brushes, %d brush faces -> %d surfaces (%d buried, %d compiler-only)\n",
 		stats.brushes, stats.facesBuilt, stats.facesEmitted, stats.facesCulledCsg, stats.facesCulledNoDraw);
-	std::printf("  %d entities (%d brush), %d materials\n",
-		stats.entities, stats.brushEntities, stats.materials);
+	std::printf("  %d entities (%d brush), %d static props, %d materials\n",
+		stats.entities, stats.brushEntities, stats.staticProps, stats.materials);
 	if (stats.missingMaterials > 0)
 	{
 		// Said loudly and by name, because this is the failure that does not look like one: vbsp records zero

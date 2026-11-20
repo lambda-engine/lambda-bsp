@@ -6,8 +6,10 @@
 #include "KeyValues.h"
 #include "Materials.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <unordered_map>
@@ -812,6 +814,210 @@ dmodel_t EmitModel(LumpBuilder& out, std::vector<Brush>& brushes, PlanePool& pla
 	return model;
 }
 
+// ---------------------------------------------------------------------------------------------- static props
+
+// GAMELUMP_STATIC_PROPS (public/gamebspfile.h), the version vbsp writes.
+constexpr int32_t GAMELUMP_STATIC_PROPS = ('s' << 24) | ('p' << 16) | ('r' << 8) | 'p';
+constexpr uint16_t GAMELUMP_STATIC_PROPS_VERSION = 6;
+constexpr int STATIC_PROP_NAME_LENGTH = 128;
+
+enum : uint8_t
+{
+	STATIC_PROP_FLAG_FADES = 0x1,
+	STATIC_PROP_USE_LIGHTING_ORIGIN = 0x2,
+	STATIC_PROP_IGNORE_NORMALS = 0x8,
+	STATIC_PROP_NO_SHADOW = 0x10,
+	STATIC_PROP_SCREEN_SPACE_FADE = 0x20,
+	STATIC_PROP_NO_PER_VERTEX_LIGHTING = 0x40,
+	STATIC_PROP_NO_SELF_SHADOWING = 0x80,
+};
+
+#pragma pack(push, 1)
+struct StaticPropLump_t		// version 6
+{
+	dvec3_t m_Origin;
+	dvec3_t m_Angles;
+	uint16_t m_PropType = 0;
+	uint16_t m_FirstLeaf = 0;
+	uint16_t m_LeafCount = 0;
+	uint8_t m_Solid = 0;
+	uint8_t m_Flags = 0;
+	int32_t m_Skin = 0;
+	float m_FadeMinDist = 0.0f;
+	float m_FadeMaxDist = 0.0f;
+	dvec3_t m_LightingOrigin;
+	float m_flForcedFadeScale = 1.0f;
+	uint16_t m_nMinDXLevel = 0;
+	uint16_t m_nMaxDXLevel = 0;
+};
+#pragma pack(pop)
+static_assert(sizeof(StaticPropLump_t) == 64, "StaticPropLump_t v6 is 64 bytes");
+
+int IntKey(const EntityDef& e, const char* key)
+{
+	const std::string* v = e.Find(key);
+	return v ? std::atoi(v->c_str()) : 0;
+}
+
+float FloatKey(const EntityDef& e, const char* key)
+{
+	const std::string* v = e.Find(key);
+	return v ? (float)std::atof(v->c_str()) : 0.0f;
+}
+
+/**
+ * LoadStudioModel + IsStaticProp: the model must exist, be a studio model, and have been compiled with $staticprop
+ * (STUDIOHDR_FLAGS_STATIC_PROP). Mapbase's rule, which drops vbsp's refusal of models with a prop_data block.
+ */
+bool CheckStaticPropModel(const FileSystem& files, const std::string& name, const char* entityType)
+{
+	std::vector<uint8_t> mdl;
+	if (!files.ReadFile(name, mdl) || mdl.size() < 156
+		|| (std::memcmp(mdl.data(), "IDST", 4) != 0 && std::memcmp(mdl.data(), "IDAG", 4) != 0))
+	{
+		std::printf("  warning: Error loading studio model \"%s\"!\n", name.c_str());
+		return false;
+	}
+	int32_t flags = 0;
+	std::memcpy(&flags, mdl.data() + 152, 4);	// studiohdr_t::flags
+	constexpr int32_t STUDIOHDR_FLAGS_STATIC_PROP = 1 << 4;
+	if ((flags & STUDIOHDR_FLAGS_STATIC_PROP) == 0)
+	{
+		std::printf("  warning: Error! To use model \"%s\"\n      with %s, it must be compiled with $staticprop!\n",
+			name.c_str(), entityType);
+		return false;
+	}
+	return true;
+}
+
+Vec3 VectorKey(const EntityDef& e, const char* key)
+{
+	double v[3] = { 0, 0, 0 };
+	if (const std::string* text = e.Find(key))
+	{
+		ParseNumbers(*text, v, 3);
+	}
+	return Vec3(v[0], v[1], v[2]);
+}
+
+/**
+ * EmitStaticProps (utils/vbsp/staticprop.cpp): every prop_static becomes an entry of the 'sprp' game lump and leaves
+ * the entity lump. The props' leaves are the world's one leaf, which is the whole of LambdaBSP's tree; a prop
+ * outside the world's bounds is dropped with the warning vbsp gives one outside the map.
+ */
+std::vector<uint8_t> BuildStaticPropLump(const std::vector<EntityDef>& props, const std::vector<EntityDef>& lightingInfo,
+	const FileSystem& files, const dmodel_t& world, uint16_t worldLeaf, int& outPlaced)
+{
+	std::vector<std::string> dictionary;
+	std::vector<uint16_t> leaves;
+	std::vector<StaticPropLump_t> lump;
+	std::map<std::string, bool> modelExists;
+
+	for (const EntityDef& e : props)
+	{
+		const std::string* model = e.Find("model");
+		if (!model || model->empty())
+		{
+			continue;
+		}
+		std::string name = *model;
+		for (char& c : name)
+		{
+			if (c == '\\')
+			{
+				c = '/';
+			}
+		}
+		auto found = modelExists.find(name);
+		if (found == modelExists.end())
+		{
+			const std::string* classname = e.Find("classname");
+			found = modelExists.emplace(name, CheckStaticPropModel(files, name, classname ? classname->c_str() : "prop_static")).first;
+		}
+		if (!found->second)
+		{
+			continue;
+		}
+
+		const Vec3 origin = VectorKey(e, "origin");
+		if (origin.x < world.mins.x || origin.y < world.mins.y || origin.z < world.mins.z
+			|| origin.x > world.maxs.x || origin.y > world.maxs.y || origin.z > world.maxs.z)
+		{
+			std::printf("  warning: Static prop %s outside the map (%.2f, %.2f, %.2f)\n", name.c_str(), origin.x, origin.y, origin.z);
+			continue;
+		}
+
+		StaticPropLump_t p;
+		p.m_Origin = dvec3_t(origin);
+		p.m_Angles = dvec3_t(VectorKey(e, "angles"));
+		auto dict = std::find(dictionary.begin(), dictionary.end(), name);
+		p.m_PropType = (uint16_t)(dict - dictionary.begin());
+		if (dict == dictionary.end())
+		{
+			dictionary.push_back(name);
+		}
+		p.m_FirstLeaf = (uint16_t)leaves.size();
+		p.m_LeafCount = 1;
+		leaves.push_back(worldLeaf);
+		p.m_Solid = (uint8_t)IntKey(e, "solid");
+		p.m_Skin = IntKey(e, "skin");
+		uint8_t flags = 0;
+		if (IntKey(e, "ignorenormals") == 1) flags |= STATIC_PROP_IGNORE_NORMALS;
+		if (IntKey(e, "disableshadows") == 1) flags |= STATIC_PROP_NO_SHADOW;
+		if (IntKey(e, "disablevertexlighting") == 1) flags |= STATIC_PROP_NO_PER_VERTEX_LIGHTING;
+		if (IntKey(e, "disableselfshadowing") == 1) flags |= STATIC_PROP_NO_SELF_SHADOWING;
+		if (IntKey(e, "screenspacefade") == 1) flags |= STATIC_PROP_SCREEN_SPACE_FADE;
+		const std::string* fadeScale = e.Find("fadescale");
+		p.m_flForcedFadeScale = (fadeScale && !fadeScale->empty()) ? FloatKey(e, "fadescale") : 1.0f;
+		p.m_FadeMaxDist = FloatKey(e, "fademaxdist");
+		if (p.m_FadeMaxDist > 0.0f)
+		{
+			flags |= STATIC_PROP_FLAG_FADES;
+			p.m_FadeMinDist = FloatKey(e, "fademindist");
+			if (p.m_FadeMinDist < 0.0f)
+			{
+				p.m_FadeMinDist = p.m_FadeMaxDist;
+			}
+		}
+		p.m_nMinDXLevel = (uint16_t)IntKey(e, "mindxlevel");
+		p.m_nMaxDXLevel = (uint16_t)IntKey(e, "maxdxlevel");
+		// ComputeLightingOrigin: the info_lighting of that name, the last one if there are several.
+		const std::string* lightingOrigin = e.Find("lightingorigin");
+		if (lightingOrigin && !lightingOrigin->empty())
+		{
+			for (auto it = lightingInfo.rbegin(); it != lightingInfo.rend(); ++it)
+			{
+				const std::string* target = it->Find("targetname");
+				if (target && *target == *lightingOrigin)
+				{
+					p.m_LightingOrigin = dvec3_t(VectorKey(*it, "origin"));
+					flags |= STATIC_PROP_USE_LIGHTING_ORIGIN;
+					break;
+				}
+			}
+		}
+		p.m_Flags = flags;
+		lump.push_back(p);
+	}
+
+	// SetLumpData: the dictionary, the leaves, the props, each preceded by its count.
+	std::vector<uint8_t> out;
+	auto putInt = [&out](int32_t v) { const uint8_t* b = (const uint8_t*)&v; out.insert(out.end(), b, b + 4); };
+	putInt((int32_t)dictionary.size());
+	for (const std::string& name : dictionary)
+	{
+		char entry[STATIC_PROP_NAME_LENGTH] = {};
+		std::strncpy(entry, name.c_str(), STATIC_PROP_NAME_LENGTH - 1);
+		out.insert(out.end(), entry, entry + STATIC_PROP_NAME_LENGTH);
+	}
+	putInt((int32_t)leaves.size());
+	out.insert(out.end(), (const uint8_t*)leaves.data(), (const uint8_t*)(leaves.data() + leaves.size()));
+	putInt((int32_t)lump.size());
+	out.insert(out.end(), (const uint8_t*)lump.data(), (const uint8_t*)(lump.data() + lump.size()));
+	outPlaced = (int)lump.size();
+	return out;
+}
+
 std::string BuildEntityLump(const std::vector<EntityDef>& entities)
 {
 	std::string text;
@@ -944,6 +1150,8 @@ bool CompileMap(const CompileOptions& options, CompileStats& stats, std::string&
 	const size_t worldspawnIndex = entities.size() - 1;
 
 	std::vector<EntityDef> brushEntities;
+	std::vector<EntityDef> staticProps;		// leave the entity lump for the 'sprp' game lump
+	std::vector<EntityDef> lightingInfo;	// info_lighting: only a lighting origin for them, stripped too
 	for (const KeyValues* ent : vmf->GetBlocks("entity"))
 	{
 		EntityDef def;
@@ -972,6 +1180,17 @@ bool CompileMap(const CompileOptions& options, CompileStats& stats, std::string&
 			{
 				worldBrushes.push_back(std::move(b));
 			}
+			continue;
+		}
+		if (classname && def.brushes.empty()
+			&& (EqualsNoCase(*classname, "prop_static") || EqualsNoCase(*classname, "static_prop")))
+		{
+			staticProps.push_back(std::move(def));
+			continue;
+		}
+		if (classname && EqualsNoCase(*classname, "info_lighting"))
+		{
+			lightingInfo.push_back(std::move(def));
 			continue;
 		}
 		if (def.brushes.empty())
@@ -1087,6 +1306,14 @@ bool CompileMap(const CompileOptions& options, CompileStats& stats, std::string&
 
 	BspWriter writer;
 	writer.SetMapRevision(world->GetInt("mapversion", 0));
+	{
+		// Written even when empty, as vbsp does: the engine expects the lump.
+		int placed = 0;
+		const uint16_t worldLeaf = (uint16_t)(-1 - out.models[0].headnode);
+		writer.AddGameLump(GAMELUMP_STATIC_PROPS, GAMELUMP_STATIC_PROPS_VERSION,
+			BuildStaticPropLump(staticProps, lightingInfo, files, out.models[0], worldLeaf, placed));
+		stats.staticProps = placed;
+	}
 	writer.SetLumpString(LUMP_ENTITIES, BuildEntityLump(entities));
 	writer.SetLumpArray(LUMP_PLANES, out.planes);
 	writer.SetLumpArray(LUMP_TEXDATA, out.texdatas);
