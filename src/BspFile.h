@@ -44,6 +44,7 @@ enum ELump
 	LUMP_PAKFILE = 40,
 	LUMP_TEXDATA_STRING_DATA = 43,
 	LUMP_TEXDATA_STRING_TABLE = 44,
+	LUMP_OVERLAYS = 45,
 	LUMP_DISP_TRIS = 48,
 };
 
@@ -234,6 +235,22 @@ struct CDispTri
 	uint16_t m_uiTags = 0;
 };
 static_assert(sizeof(CDispTri) == 2, "CDispTri size");
+
+// bspfile.h: an info_overlay, compiled.
+constexpr int OVERLAY_BSP_FACE_COUNT = 64;
+struct doverlay_t
+{
+	int32_t nId = 0;
+	int16_t nTexInfo = 0;
+	uint16_t m_nFaceCountAndRenderOrder = 0;	// face count: 14 bits; render order: 2
+	int32_t aFaces[OVERLAY_BSP_FACE_COUNT] = {};
+	float flU[2] = { 0, 0 };
+	float flV[2] = { 0, 0 };
+	dvec3_t vecUVPoints[4];
+	dvec3_t vecOrigin;
+	dvec3_t vecBasisNormal;
+};
+static_assert(sizeof(doverlay_t) == 352, "doverlay_t size");
 
 #pragma pack(pop)
 

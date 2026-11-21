@@ -36,7 +36,8 @@ struct CompileStats
 	int facesCulledCsg = 0;
 	int materials = 0;
 	int missingMaterials = 0;
-	int displacements = 0;		// displacement faces written with their dispinfo
+	int displacements = 0;
+	int overlays = 0;			// info_overlays written to LUMP_OVERLAYS		// displacement faces written with their dispinfo
 	double seconds = 0.0;
 };
 

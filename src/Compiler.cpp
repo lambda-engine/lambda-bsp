@@ -121,6 +121,7 @@ struct DispData
 
 struct Side
 {
+	int id = 0;							// the VMF side's "id", which info_overlay's "sides" names
 	int planenum = 0;
 	BrushTexture tex;
 	Winding winding;					// the face before CSG
@@ -267,6 +268,7 @@ bool ParseSide(const KeyValues& kv, PlanePool& planes, MaterialCache& materials,
 		return false;
 	}
 	outSide.planenum = planes.Find(normal, Dot(p0, normal));
+	outSide.id = (int)kv.GetNumber("id", 0.0);
 
 	outSide.tex.material = kv.GetString("material");
 	double axis[3] = { 1, 0, 0 };
@@ -520,6 +522,8 @@ struct LumpBuilder
 	std::vector<uint16_t> leafbrushes;
 	std::vector<dleaf_t> leafs;
 	std::vector<ddispinfo_t> dispinfos;
+	std::vector<doverlay_t> overlays;
+	std::map<int, std::vector<int>> sideFaces;		// Overlay_AddFaceToLists: which faces each side became
 	std::vector<CDispVert> dispverts;
 	std::vector<CDispTri> disptris;
 
@@ -864,6 +868,10 @@ void EmitDisplacement(LumpBuilder& out, const Brush& brush, const Side& side, Pl
 	const int texinfo = EmitTexInfo(out, side.tex, side.surfaceFlags, texdata, Vec3());
 	const size_t before = out.faces.size();
 	EmitFace(out, side.winding, side.planenum, texinfo);
+	if (out.faces.size() == before + 1)
+	{
+		out.sideFaces[side.id].push_back((int)before);
+	}
 	if (out.faces.size() != before + 1 || out.faces.back().numedges != 4)
 	{
 		if (out.faces.size() != before)
@@ -961,6 +969,10 @@ dmodel_t EmitModel(LumpBuilder& out, std::vector<Brush>& brushes, PlanePool& pla
 				const size_t before = out.faces.size();
 				EmitFace(out, moved, side.planenum, texinfo);
 				stats.facesEmitted += (int)(out.faces.size() - before);
+				for (size_t f = before; f < out.faces.size(); ++f)
+				{
+					out.sideFaces[side.id].push_back((int)f);
+				}
 			}
 		}
 	}
@@ -1328,6 +1340,7 @@ bool CompileMap(const CompileOptions& options, CompileStats& stats, std::string&
 	std::vector<EntityDef> brushEntities;
 	std::vector<EntityDef> staticProps;		// leave the entity lump for the 'sprp' game lump
 	std::vector<EntityDef> lightingInfo;	// info_lighting: only a lighting origin for them, stripped too
+	std::vector<EntityDef> overlayDefs;		// info_overlay: compiled into LUMP_OVERLAYS
 	for (const KeyValues* ent : vmf->GetBlocks("entity"))
 	{
 		EntityDef def;
@@ -1362,6 +1375,22 @@ bool CompileMap(const CompileOptions& options, CompileStats& stats, std::string&
 			&& (EqualsNoCase(*classname, "prop_static") || EqualsNoCase(*classname, "static_prop")))
 		{
 			staticProps.push_back(std::move(def));
+			continue;
+		}
+		if (classname && def.brushes.empty() && EqualsNoCase(*classname, "info_overlay"))
+		{
+			// Overlay_GetFromEntity: the overlay is compiled into LUMP_OVERLAYS. A named one leaves an
+			// info_overlay_accessor behind with its index; an unnamed one leaves nothing.
+			const int overlayId = (int)overlayDefs.size();
+			overlayDefs.push_back(def);
+			const std::string* name = def.Find("targetname");
+			if (name && !name->empty())
+			{
+				EntityDef accessor = def;
+				accessor.Set("classname", "info_overlay_accessor");
+				accessor.Set("OverlayID", std::to_string(overlayId));
+				entities.push_back(std::move(accessor));
+			}
 			continue;
 		}
 		if (classname && EqualsNoCase(*classname, "info_lighting"))
@@ -1470,6 +1499,103 @@ bool CompileMap(const CompileOptions& options, CompileStats& stats, std::string&
 		entities.push_back(def);
 	}
 
+	// Overlay_EmitOverlayFaces: each info_overlay with the faces its sides became.
+	for (size_t i = 0; i < overlayDefs.size(); ++i)
+	{
+		const EntityDef& def = overlayDefs[i];
+		doverlay_t o;
+		o.nId = (int32_t)i;
+		o.flU[0] = FloatKey(def, "StartU");
+		o.flU[1] = FloatKey(def, "EndU");
+		o.flV[0] = FloatKey(def, "StartV");
+		o.flV[1] = FloatKey(def, "EndV");
+		const Vec3 basisU = VectorKey(def, "BasisU");
+		const Vec3 basisV = VectorKey(def, "BasisV");
+		const Vec3 basisNormal = VectorKey(def, "BasisNormal");
+		for (int p = 0; p < 4; ++p)
+		{
+			o.vecUVPoints[p] = dvec3_t(VectorKey(def, ("uv" + std::to_string(p)).c_str()));
+		}
+		o.vecOrigin = dvec3_t(VectorKey(def, "BasisOrigin"));
+		o.vecBasisNormal = dvec3_t(basisNormal);
+		int renderOrder = IntKey(def, "RenderOrder");
+		if (renderOrder < 0 || renderOrder > 3)
+		{
+			renderOrder = 0;
+		}
+		// The U axis rides in the UV points' z, and a left-handed basis is marked in the fourth.
+		o.vecUVPoints[0].z = (float)basisU.x;
+		o.vecUVPoints[1].z = (float)basisU.y;
+		o.vecUVPoints[2].z = (float)basisU.z;
+		o.vecUVPoints[3].z = Dot(Cross(basisNormal, basisU), basisV) < 0.0 ? 1.0f : 0.0f;
+
+		// A texinfo with no mapping, only the material (FindOrCreateTexInfo).
+		const std::string* materialName = def.Find("material");
+		const std::string material = materialName ? *materialName : std::string();
+		const MaterialInfo& mat = materials.Get(material);
+		texinfo_t ti;
+		for (int v = 0; v < 2; ++v)
+		{
+			ti.textureVecsTexelsPerWorldUnits[v][3] = -99999.0f;
+			ti.lightmapVecsLuxelsPerWorldUnits[v][3] = -99999.0f;
+		}
+		ti.texdata = out.AddTexData(material, mat);
+		int texinfo = -1;
+		for (size_t t = 0; t < out.texinfos.size() && texinfo < 0; ++t)
+		{
+			if (std::memcmp(&out.texinfos[t], &ti, sizeof(texinfo_t)) == 0)
+			{
+				texinfo = (int)t;
+			}
+		}
+		if (texinfo < 0)
+		{
+			out.texinfos.push_back(ti);
+			texinfo = (int)out.texinfos.size() - 1;
+		}
+		o.nTexInfo = (int16_t)texinfo;
+
+		std::vector<int> faces;
+		if (const std::string* sides = def.Find("sides"))
+		{
+			const char* p = sides->c_str();
+			char* end = nullptr;
+			for (;;)
+			{
+				const long sideId = std::strtol(p, &end, 10);
+				if (end == p)
+				{
+					break;
+				}
+				p = end;
+				auto it = out.sideFaces.find((int)sideId);
+				if (it != out.sideFaces.end())
+				{
+					for (int face : it->second)
+					{
+						if (std::find(faces.begin(), faces.end(), face) == faces.end())
+						{
+							faces.push_back(face);
+						}
+					}
+				}
+			}
+		}
+		if ((int)faces.size() >= OVERLAY_BSP_FACE_COUNT)
+		{
+			std::printf("  warning: overlay %s at %.1f %.1f %.1f touches too many faces (%d, max %d); skipped\n",
+				material.c_str(), o.vecOrigin.x, o.vecOrigin.y, o.vecOrigin.z, (int)faces.size(), OVERLAY_BSP_FACE_COUNT);
+			continue;
+		}
+		o.m_nFaceCountAndRenderOrder = (uint16_t)((faces.size() & ((1 << 14) - 1)) | (renderOrder << 14));
+		for (size_t f = 0; f < faces.size(); ++f)
+		{
+			o.aFaces[f] = faces[f];
+		}
+		out.overlays.push_back(o);
+	}
+	stats.overlays = (int)out.overlays.size();
+
 	// After the models, because moving a brush entity's brushes to sit around their own origin makes planes
 	// that nothing in the map file asked for.
 	for (size_t i = 0; i < planes.Num(); ++i)
@@ -1530,6 +1656,7 @@ bool CompileMap(const CompileOptions& options, CompileStats& stats, std::string&
 	writer.SetLumpArray(LUMP_DISPINFO, out.dispinfos);
 	writer.SetLumpArray(LUMP_DISP_VERTS, out.dispverts);
 	writer.SetLumpArray(LUMP_DISP_TRIS, out.disptris);
+	writer.SetLumpArray(LUMP_OVERLAYS, out.overlays);
 	writer.SetLumpArray(LUMP_BRUSHES, out.brushes);
 	writer.SetLumpArray(LUMP_BRUSHSIDES, out.brushsides);
 	writer.SetLumpArray(LUMP_LEAFBRUSHES, out.leafbrushes);

@@ -115,6 +115,10 @@ int main(int argc, char** argv)
 		stats.brushes, stats.facesBuilt, stats.facesEmitted, stats.facesCulledCsg, stats.facesCulledNoDraw);
 	std::printf("  %d entities (%d brush), %d static props, %d materials\n",
 		stats.entities, stats.brushEntities, stats.staticProps, stats.materials);
+	if (stats.overlays > 0)
+	{
+		std::printf("  %d overlay%s\n", stats.overlays, stats.overlays == 1 ? "" : "s");
+	}
 	if (stats.displacements > 0)
 	{
 		std::printf("  %d displacement%s\n", stats.displacements, stats.displacements == 1 ? "" : "s");
