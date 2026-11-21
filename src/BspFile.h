@@ -37,11 +37,14 @@ enum ELump
 	LUMP_LEAFBRUSHES = 17,
 	LUMP_BRUSHES = 18,
 	LUMP_BRUSHSIDES = 19,
+	LUMP_DISPINFO = 26,
 	LUMP_ORIGINALFACES = 27,
+	LUMP_DISP_VERTS = 33,
 	LUMP_GAME_LUMP = 35,
 	LUMP_PAKFILE = 40,
 	LUMP_TEXDATA_STRING_DATA = 43,
 	LUMP_TEXDATA_STRING_TABLE = 44,
+	LUMP_DISP_TRIS = 48,
 };
 
 #pragma pack(push, 1)
@@ -174,6 +177,63 @@ struct dbrush_t
 	int32_t contents = 0;
 };
 static_assert(sizeof(dbrush_t) == 12, "dbrush_t size");
+
+// bspfile.h's displacement records.
+struct CDispSubNeighbor
+{
+	uint16_t m_iNeighbor = 0xFFFF;		// 0xFFFF if there is no neighbor here
+	uint8_t m_NeighborOrientation = 0;
+	uint8_t m_Span = 0;
+	uint8_t m_NeighborSpan = 0;
+	uint8_t pad = 0;
+};
+static_assert(sizeof(CDispSubNeighbor) == 6, "CDispSubNeighbor size");
+
+struct CDispNeighbor
+{
+	CDispSubNeighbor m_SubNeighbors[2];
+};
+
+struct CDispCornerNeighbors
+{
+	uint16_t m_Neighbors[4] = { 0, 0, 0, 0 };
+	uint8_t m_nNeighbors = 0;
+	uint8_t pad = 0;
+};
+static_assert(sizeof(CDispCornerNeighbors) == 10, "CDispCornerNeighbors size");
+
+struct ddispinfo_t
+{
+	dvec3_t startPosition;
+	int32_t m_iDispVertStart = 0;
+	int32_t m_iDispTriStart = 0;
+	int32_t power = 0;
+	int32_t minTess = 0;
+	float smoothingAngle = 0.0f;
+	int32_t contents = 0;
+	uint16_t m_iMapFace = 0;
+	uint16_t pad = 0;
+	int32_t m_iLightmapAlphaStart = 0;
+	int32_t m_iLightmapSamplePositionStart = 0;
+	CDispNeighbor m_EdgeNeighbors[4];
+	CDispCornerNeighbors m_CornerNeighbors[4];
+	uint32_t m_AllowedVerts[10];
+};
+static_assert(sizeof(ddispinfo_t) == 176, "ddispinfo_t size");
+
+struct CDispVert
+{
+	dvec3_t m_vVector;
+	float m_flDist = 0.0f;
+	float m_flAlpha = 0.0f;
+};
+static_assert(sizeof(CDispVert) == 20, "CDispVert size");
+
+struct CDispTri
+{
+	uint16_t m_uiTags = 0;
+};
+static_assert(sizeof(CDispTri) == 2, "CDispTri size");
 
 #pragma pack(pop)
 

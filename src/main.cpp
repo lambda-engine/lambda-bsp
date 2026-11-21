@@ -115,6 +115,10 @@ int main(int argc, char** argv)
 		stats.brushes, stats.facesBuilt, stats.facesEmitted, stats.facesCulledCsg, stats.facesCulledNoDraw);
 	std::printf("  %d entities (%d brush), %d static props, %d materials\n",
 		stats.entities, stats.brushEntities, stats.staticProps, stats.materials);
+	if (stats.displacements > 0)
+	{
+		std::printf("  %d displacement%s\n", stats.displacements, stats.displacements == 1 ? "" : "s");
+	}
 	if (stats.missingMaterials > 0)
 	{
 		// Said loudly and by name, because this is the failure that does not look like one: vbsp records zero

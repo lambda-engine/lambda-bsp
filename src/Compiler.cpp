@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <memory>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -105,6 +106,19 @@ struct BrushTexture
 	double lightmapScale = 16.0;
 };
 
+/** A side's "dispinfo" as Hammer writes it (vbsp's mapdispinfo_t, as far as the BSP needs it). */
+struct DispData
+{
+	int power = 0;
+	Vec3 startPosition;
+	int flags = 0;
+	std::vector<Vec3> normals;		// "normals": the field vector at each vertex
+	std::vector<double> distances;	// "distances": how far along it
+	std::vector<Vec3> offsets;		// "offsets": added after
+	std::vector<double> alphas;		// "alphas": the blend to $basetexture2, 0-255
+	std::vector<int> triTags;		// "triangle_tags"
+};
+
 struct Side
 {
 	int planenum = 0;
@@ -114,6 +128,7 @@ struct Side
 	int surfaceFlags = 0;
 	int texinfo = -1;
 	bool bHasDisplacement = false;
+	std::shared_ptr<DispData> disp;
 };
 
 struct Brush
@@ -162,6 +177,76 @@ struct EntityDef
 // Reading
 // ---------------------------------------------------------------------------------------------------------
 
+/** The numbers of every "rowN" of a dispinfo sub-block, rows in order. */
+std::vector<double> ReadDispRows(const KeyValues* block, int rows)
+{
+	std::vector<double> out;
+	if (!block)
+	{
+		return out;
+	}
+	for (int r = 0; r < rows; ++r)
+	{
+		const std::string row = block->GetString("row" + std::to_string(r));
+		const char* p = row.c_str();
+		char* end = nullptr;
+		for (;;)
+		{
+			const double v = std::strtod(p, &end);
+			if (end == p)
+			{
+				break;
+			}
+			out.push_back(v);
+			p = end;
+		}
+	}
+	return out;
+}
+
+/** LoadDispInfoCallback and its sub-blocks: the power, start, flags, and the per-vertex rows. */
+std::shared_ptr<DispData> ParseDispInfo(const KeyValues& kv)
+{
+	auto disp = std::make_shared<DispData>();
+	disp->power = (int)kv.GetNumber("power", 0.0);
+	double start[3] = { 0, 0, 0 };
+	std::string startText = kv.GetString("startposition");
+	for (char& c : startText)
+	{
+		if (c == '[' || c == ']')
+		{
+			c = ' ';
+		}
+	}
+	ParseNumbers(startText, start, 3);
+	disp->startPosition = Vec3(start[0], start[1], start[2]);
+	disp->flags = (int)kv.GetNumber("flags", 0.0);
+	if (disp->power < 2 || disp->power > 4)
+	{
+		return nullptr;
+	}
+	const int width = (1 << disp->power) + 1;
+	const int numVerts = width * width;
+	const std::vector<double> normals = ReadDispRows(kv.GetBlock("normals"), width);
+	const std::vector<double> distances = ReadDispRows(kv.GetBlock("distances"), width);
+	const std::vector<double> offsets = ReadDispRows(kv.GetBlock("offsets"), width);
+	const std::vector<double> alphas = ReadDispRows(kv.GetBlock("alphas"), width);
+	const std::vector<double> tags = ReadDispRows(kv.GetBlock("triangle_tags"), width - 1);
+	for (int i = 0; i < numVerts; ++i)
+	{
+		disp->normals.push_back((int)normals.size() >= i * 3 + 3 ? Vec3(normals[i * 3], normals[i * 3 + 1], normals[i * 3 + 2]) : Vec3(0, 0, 1));
+		disp->distances.push_back((int)distances.size() > i ? distances[i] : 0.0);
+		disp->offsets.push_back((int)offsets.size() >= i * 3 + 3 ? Vec3(offsets[i * 3], offsets[i * 3 + 1], offsets[i * 3 + 2]) : Vec3());
+		disp->alphas.push_back((int)alphas.size() > i ? alphas[i] : 0.0);
+	}
+	const int numTris = (1 << disp->power) * (1 << disp->power) * 2;
+	for (int i = 0; i < numTris; ++i)
+	{
+		disp->triTags.push_back((int)tags.size() > i ? (int)tags[i] : 0);
+	}
+	return disp;
+}
+
 bool ParseSide(const KeyValues& kv, PlanePool& planes, MaterialCache& materials, Side& outSide, std::string& outError)
 {
 	double pts[3][3];
@@ -204,10 +289,13 @@ bool ParseSide(const KeyValues& kv, PlanePool& planes, MaterialCache& materials,
 		outSide.tex.lightmapScale = 16.0;
 	}
 
-	// A displacement replaces the face it sits on with a subdivided mesh. LambdaBSP does not generate that mesh
-	// yet, and emitting the flat face in its place would be a lie the renderer cannot tell from real geometry -
-	// so the side is marked and skipped, and the compile says how many were dropped.
+	// A displacement replaces the face it sits on with a subdivided mesh: the face itself goes in the BSP with its
+	// dispinfo, and the engine lays the mesh over it.
 	outSide.bHasDisplacement = kv.GetBlock("dispinfo") != nullptr;
+	if (outSide.bHasDisplacement)
+	{
+		outSide.disp = ParseDispInfo(*kv.GetBlock("dispinfo"));
+	}
 
 	const MaterialInfo& mat = materials.Get(outSide.tex.material);
 	outSide.surfaceFlags = mat.surfaceFlags;
@@ -431,6 +519,9 @@ struct LumpBuilder
 	std::vector<dbrushside_t> brushsides;
 	std::vector<uint16_t> leafbrushes;
 	std::vector<dleaf_t> leafs;
+	std::vector<ddispinfo_t> dispinfos;
+	std::vector<CDispVert> dispverts;
+	std::vector<CDispTri> disptris;
 
 	std::unordered_map<uint64_t, int> vertexLookup;
 	std::map<std::pair<int, int>, int> edgeLookup;
@@ -755,8 +846,78 @@ void EmitModelBrushes(LumpBuilder& out, std::vector<Brush>& brushes, PlanePool& 
 	out.leafs.push_back(leaf);
 }
 
+/**
+ * EmitInitialDispInfos for one displacement side: its whole winding as the base face (never split), and the
+ * ddispinfo_t, verts and triangle tags the engine builds the surface from - each vertex's field vector times its
+ * distance plus its offset, renormalised into a direction and a length.
+ */
+void EmitDisplacement(LumpBuilder& out, const Brush& brush, const Side& side, PlanePool& planes, MaterialCache& materials,
+	Bounds& bounds, CompileStats& stats)
+{
+	if (!side.disp || side.winding.points.size() != 4)
+	{
+		std::printf("  warning: a displacement that is not on a four-sided face was skipped\n");
+		return;
+	}
+	const MaterialInfo& mat = materials.Get(side.tex.material);
+	const int texdata = out.AddTexData(side.tex.material, mat);
+	const int texinfo = EmitTexInfo(out, side.tex, side.surfaceFlags, texdata, Vec3());
+	const size_t before = out.faces.size();
+	EmitFace(out, side.winding, side.planenum, texinfo);
+	if (out.faces.size() != before + 1 || out.faces.back().numedges != 4)
+	{
+		if (out.faces.size() != before)
+		{
+			out.faces.pop_back();
+		}
+		std::printf("  warning: a displacement's base face did not survive as a quad and was skipped\n");
+		return;
+	}
+	for (const Vec3& p : side.winding.points)
+	{
+		bounds.Add(p);
+	}
+
+	const DispData& d = *side.disp;
+	ddispinfo_t info;
+	info.startPosition = dvec3_t(d.startPosition);
+	info.m_iDispVertStart = (int32_t)out.dispverts.size();
+	info.m_iDispTriStart = (int32_t)out.disptris.size();
+	info.power = d.power;
+	// If the high bit is set - this is FLAGS!
+	info.minTess = (int32_t)((uint32_t)d.flags | 0x80000000u);
+	info.contents = brush.contents;
+	info.m_iMapFace = (uint16_t)before;
+	// Every vertex active: the full surface, as an engine without LOD draws it anyway.
+	for (uint32_t& word : info.m_AllowedVerts)
+	{
+		word = 0xFFFFFFFFu;
+	}
+	for (size_t j = 0; j < d.normals.size(); ++j)
+	{
+		Vec3 v = d.normals[j] * d.distances[j] + d.offsets[j];
+		const double dist = Length(v);
+		v = dist > 0.0 ? v * (1.0 / dist) : Vec3();
+		CDispVert vert;
+		vert.m_vVector = dvec3_t(v);
+		vert.m_flDist = (float)dist;
+		vert.m_flAlpha = (float)d.alphas[j];
+		out.dispverts.push_back(vert);
+	}
+	for (int tag : d.triTags)
+	{
+		CDispTri tri;
+		tri.m_uiTags = (uint16_t)tag;
+		out.disptris.push_back(tri);
+	}
+	out.faces.back().dispinfo = (int16_t)out.dispinfos.size();
+	out.dispinfos.push_back(info);
+	stats.facesEmitted++;
+	stats.displacements++;
+}
+
 dmodel_t EmitModel(LumpBuilder& out, std::vector<Brush>& brushes, PlanePool& planes,
-	MaterialCache& materials, const Vec3& origin, CompileStats& stats)
+	MaterialCache& materials, const Vec3& origin, CompileStats& stats, const std::vector<Brush>* dispBrushes = nullptr)
 {
 	dmodel_t model;
 	model.firstface = (int32_t)out.faces.size();
@@ -800,6 +961,21 @@ dmodel_t EmitModel(LumpBuilder& out, std::vector<Brush>& brushes, PlanePool& pla
 				const size_t before = out.faces.size();
 				EmitFace(out, moved, side.planenum, texinfo);
 				stats.facesEmitted += (int)(out.faces.size() - before);
+			}
+		}
+	}
+
+	// The displacements: the world's only (DispGetFaceInfo refuses them on entities).
+	if (dispBrushes)
+	{
+		for (const Brush& brush : *dispBrushes)
+		{
+			for (const Side& side : brush.sides)
+			{
+				if (side.bHasDisplacement)
+				{
+					EmitDisplacement(out, brush, side, planes, materials, bounds, stats);
+				}
 			}
 		}
 	}
@@ -1212,6 +1388,31 @@ bool CompileMap(const CompileOptions& options, CompileStats& stats, std::string&
 		ChopBrushes(brushes, planes, options.bNoCsg, stats);
 	};
 
+	// "find a map brushes with displacement surfaces and remove them from the "world"": a brush with a
+	// displacement side is not solid, cuts nothing and is in no tree - only its displacement faces remain.
+	std::vector<Brush> dispBrushes;
+	for (size_t i = 0; i < worldBrushes.size();)
+	{
+		bool bDisp = false;
+		for (const Side& s : worldBrushes[i].sides)
+		{
+			bDisp = bDisp || s.bHasDisplacement;
+		}
+		if (bDisp)
+		{
+			dispBrushes.push_back(std::move(worldBrushes[i]));
+			worldBrushes.erase(worldBrushes.begin() + i);
+		}
+		else
+		{
+			++i;
+		}
+	}
+	for (Brush& b : dispBrushes)
+	{
+		BuildBrushWindings(b, planes);
+	}
+
 	prepare(worldBrushes);
 	for (EntityDef& def : brushEntities)
 	{
@@ -1244,7 +1445,7 @@ bool CompileMap(const CompileOptions& options, CompileStats& stats, std::string&
 
 	// ------------------------------------------------------------------ lumps
 	LumpBuilder out;
-	out.models.push_back(EmitModel(out, worldBrushes, planes, materials, Vec3(), stats));
+	out.models.push_back(EmitModel(out, worldBrushes, planes, materials, Vec3(), stats, &dispBrushes));
 
 	// worldspawn advertises the extent of the level, the way vbsp writes it.
 	{
@@ -1326,6 +1527,9 @@ bool CompileMap(const CompileOptions& options, CompileStats& stats, std::string&
 	writer.SetLumpArray(LUMP_TEXDATA_STRING_TABLE, out.texdataStringTable);
 	writer.SetLumpBytes(LUMP_TEXDATA_STRING_DATA,
 		(const uint8_t*)out.texdataStringData.data(), out.texdataStringData.size());
+	writer.SetLumpArray(LUMP_DISPINFO, out.dispinfos);
+	writer.SetLumpArray(LUMP_DISP_VERTS, out.dispverts);
+	writer.SetLumpArray(LUMP_DISP_TRIS, out.disptris);
 	writer.SetLumpArray(LUMP_BRUSHES, out.brushes);
 	writer.SetLumpArray(LUMP_BRUSHSIDES, out.brushsides);
 	writer.SetLumpArray(LUMP_LEAFBRUSHES, out.leafbrushes);
