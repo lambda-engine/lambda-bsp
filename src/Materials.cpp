@@ -234,7 +234,16 @@ MaterialInfo MaterialCache::Load(const std::string& normalizedName)
 	info.bFound = true;
 
 	// A patch overriding a value adds it ahead of the original, so the first hit is the right one.
-	info.baseTexture = NormalizePath(kv->GetString("$basetexture"));
+	// CMaterial::FindRepresentativeTexture: the base texture, or for a material without one (water, specular
+	// decals) the first of these that it has. Its size is the material's mapping size.
+	for (const char* var : { "$basetexture", "$flowmap", "$envmapmask", "$bumpmap", "$dudvmap", "$normalmap" })
+	{
+		info.baseTexture = NormalizePath(kv->GetString(var));
+		if (!info.baseTexture.empty())
+		{
+			break;
+		}
+	}
 	if (info.baseTexture.empty())
 	{
 		info.baseTexture = NormalizePath(kv->GetString("$basetexture2"));
