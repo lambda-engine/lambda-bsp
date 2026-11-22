@@ -23,7 +23,9 @@ if not exist "%GAME_DIR%" (
 	exit /b 1
 )
 
-rem Where the game's binaries live, which is where LambdaBSP.exe is built to and run from.
-set "BIN_DIR=%GAME_DIR%\LambdaEngine\Binaries\Win64"
+rem Where the game's binaries live, which is where LambdaBSP.exe is built to and run from: <game>\Project\, or
+rem <game>\LambdaEngine\ in an install from before the project was renamed.
+set "BIN_DIR=%GAME_DIR%\Project\Binaries\Win64"
+if not exist "%GAME_DIR%\Project" if exist "%GAME_DIR%\LambdaEngine" set "BIN_DIR=%GAME_DIR%\LambdaEngine\Binaries\Win64"
 rem The mod folder inside the game repository - the default for anything that takes one.
 set "MOD_DIR=%GAME_DIR%\Mods\lambda"
