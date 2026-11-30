@@ -54,6 +54,18 @@ private:
 	std::vector<std::string> MountDescriptions;
 
 	void MountPluginsFolder(const std::string& pluginsDir, std::vector<std::string>& outLog);
+	/**
+	 * One "game" search path, as the engine's FLambdaFileSystem reads it: |gameinfo_path| (the mod), |engine_path| (the
+	 * game's root, the folder Mods/ and Addons/ are in), |addon_path| (the addon whose addoninfo.txt names it),
+	 * |steamlibrary_path| (every Steam library); a relative path starts from baseDir; a trailing /* mounts every folder
+	 * and VPK inside; a .vpk is an archive, anything else a folder.
+	 */
+	void MountGameValue(std::string value, const std::string& modDir, const std::string& engineDir, const std::string& addonDir,
+		const std::string& baseDir, std::vector<std::string>& outLog);
+	/** An "addons" search path: one addon folder, or with a trailing /* every folder inside that has an addoninfo.txt. */
+	void MountAddonsValue(std::string value, const std::string& modDir, const std::string& engineDir, std::vector<std::string>& outLog);
+	/** One addon: the search paths its addoninfo.txt lists, in the order written. */
+	void MountAddon(const std::string& addonDir, const std::string& modDir, const std::string& engineDir, std::vector<std::string>& outLog);
 	void MountSteamPath(const std::string& tail, std::vector<std::string>& outLog);
 };
 

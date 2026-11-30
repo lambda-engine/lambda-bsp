@@ -280,6 +280,160 @@ void FileSystem::MountSteamPath(const std::string& tail, std::vector<std::string
 	outLog.push_back("warning: search path not found in any Steam library: " + tail);
 }
 
+namespace
+{
+	bool StartsWith(const std::string& s, const std::string& prefix) { return s.rfind(prefix, 0) == 0; }
+	bool EndsWithStar(const std::string& s)
+	{
+		return s.size() >= 2 && s[s.size() - 1] == '*' && (s[s.size() - 2] == '/' || s[s.size() - 2] == '\\');
+	}
+	bool IsVpkPath(const std::string& s)
+	{
+		const std::string n = NormalizePath(s);
+		return n.size() > 4 && n.substr(n.size() - 4) == ".vpk";
+	}
+	bool IsAbsolutePath(const std::string& s)
+	{
+		return s.size() > 1 && (s[1] == ':' || s[0] == '/' || s[0] == '\\');
+	}
+	/** |engine_path|: the folder Mods/ is in, when the mod sits in one; otherwise the mod's own parent. */
+	std::string FindEngineDir(const std::string& modDir)
+	{
+		std::string mod = modDir;
+		while (!mod.empty() && (mod.back() == '/' || mod.back() == '\\'))
+		{
+			mod.pop_back();
+		}
+		const std::string parent = GetDirectoryName(mod);
+		std::string parentName = GetFileName(parent);
+		for (char& c : parentName)
+		{
+			c = (char)tolower((unsigned char)c);
+		}
+		return parentName == "mods" ? GetDirectoryName(parent) : parent;
+	}
+}
+
+void FileSystem::MountGameValue(std::string value, const std::string& modDir, const std::string& engineDir,
+	const std::string& addonDir, const std::string& baseDir, std::vector<std::string>& outLog)
+{
+	const std::string gameInfoToken = "|gameinfo_path|";
+	const std::string engineToken = "|engine_path|";
+	const std::string addonToken = "|addon_path|";
+	const std::string steamToken = "|steamlibrary_path|";
+	const std::string allSourceToken = "|all_source_engine_paths|";
+	if (StartsWith(value, steamToken))
+	{
+		MountSteamPath(value.substr(steamToken.size()), outLog);
+		return;
+	}
+	std::string root = baseDir;
+	if (StartsWith(value, gameInfoToken))
+	{
+		root = modDir;
+		value = value.substr(gameInfoToken.size());
+	}
+	else if (StartsWith(value, engineToken))
+	{
+		root = engineDir;
+		value = value.substr(engineToken.size());
+	}
+	else if (StartsWith(value, addonToken))
+	{
+		root = addonDir;
+		value = value.substr(addonToken.size());
+	}
+	else if (StartsWith(value, allSourceToken))
+	{
+		value = value.substr(allSourceToken.size());
+	}
+	const std::string full = (value.empty() || value == ".") ? root : (IsAbsolutePath(value) ? value : JoinPath(root, value));
+	if (EndsWithStar(full))
+	{
+		// Every folder and VPK inside it, alphabetically.
+		MountPluginsFolder(full.substr(0, full.size() - 2), outLog);
+		return;
+	}
+	if (IsVpkPath(full))
+	{
+		if (!MountVpk(full))
+		{
+			outLog.push_back("warning: could not mount " + full);
+		}
+		return;
+	}
+	MountDirectory(full);
+}
+
+void FileSystem::MountAddon(const std::string& addonDir, const std::string& modDir, const std::string& engineDir, std::vector<std::string>& outLog)
+{
+	std::vector<uint8_t> data;
+	if (!ReadWholeFile(JoinPath(addonDir, "addoninfo.txt"), data))
+	{
+		outLog.push_back("warning: no addoninfo.txt in " + addonDir);
+		return;
+	}
+	const std::string text((const char*)data.data(), data.size());
+	std::string error;
+	KeyValues* kv = KeyValues::ParseDocument(text, &error);
+	if (!kv)
+	{
+		outLog.push_back("addoninfo.txt: " + error);
+		return;
+	}
+	const KeyValues* info = kv->GetBlock("AddonInfo");
+	const KeyValues* searchPaths = info ? info->GetBlock("SearchPaths") : nullptr;
+	if (searchPaths)
+	{
+		for (const KeyValues::Entry& e : searchPaths->GetEntries())
+		{
+			if (!e.block && !e.value.empty())
+			{
+				MountGameValue(e.value, modDir, engineDir, addonDir, addonDir, outLog);
+			}
+		}
+	}
+	delete kv;
+}
+
+void FileSystem::MountAddonsValue(std::string value, const std::string& modDir, const std::string& engineDir, std::vector<std::string>& outLog)
+{
+	const std::string gameInfoToken = "|gameinfo_path|";
+	const std::string engineToken = "|engine_path|";
+	std::string root = modDir;
+	if (StartsWith(value, gameInfoToken))
+	{
+		value = value.substr(gameInfoToken.size());
+	}
+	else if (StartsWith(value, engineToken))
+	{
+		root = engineDir;
+		value = value.substr(engineToken.size());
+	}
+	const std::string full = IsAbsolutePath(value) ? value : JoinPath(root, value);
+	if (!EndsWithStar(full))
+	{
+		if (DirectoryExists(full))
+		{
+			MountAddon(full, modDir, engineDir, outLog);
+		}
+		return;
+	}
+	const std::string folder = full.substr(0, full.size() - 2);
+	if (!DirectoryExists(folder))
+	{
+		return;
+	}
+	for (const std::string& name : ListDirectory(folder, true))
+	{
+		const std::string addon = JoinPath(folder, name);
+		if (FileExistsOnDisk(JoinPath(addon, "addoninfo.txt")))
+		{
+			MountAddon(addon, modDir, engineDir, outLog);
+		}
+	}
+}
+
 bool FileSystem::MountGameInfo(const std::string& modDir, std::vector<std::string>& outLog)
 {
 	std::vector<uint8_t> data;
@@ -308,10 +462,26 @@ bool FileSystem::MountGameInfo(const std::string& modDir, std::vector<std::strin
 		return false;
 	}
 
+	const std::string engineDir = FindEngineDir(modDir);
 	for (const KeyValues::Entry& e : searchPaths->GetEntries())
 	{
 		if (e.block || e.value.empty())
 		{
+			continue;
+		}
+		std::string key = e.key;
+		for (char& c : key)
+		{
+			c = (char)tolower((unsigned char)c);
+		}
+		if (key == "addons")
+		{
+			MountAddonsValue(e.value, modDir, engineDir, outLog);
+			continue;
+		}
+		if (StartsWith(e.value, "|engine_path|") || EndsWithStar(e.value))
+		{
+			MountGameValue(e.value, modDir, engineDir, std::string(), modDir, outLog);
 			continue;
 		}
 		std::string path = e.value;
